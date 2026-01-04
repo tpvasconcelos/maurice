@@ -3,7 +3,9 @@
 # ============================================================================
 
 # add custom entries here...
-
+diskcache_cache/
+joblib_cache/
+.maurice_cache/
 
 # ============================================================================
 #  Based on https://github.com/github/gitignore
