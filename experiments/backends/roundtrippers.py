@@ -27,7 +27,6 @@ import pyfory
 from diskcache import Cache, Disk
 from joblib import Memory
 
-
 DEFAULT_PROTOCOL = pickle.HIGHEST_PROTOCOL
 
 
@@ -64,14 +63,14 @@ class BaseRoundTripper(ABC):
             key: Unique key for this roundtrip (used by cache backends)
             obj: Object to serialize and deserialize
 
-        Returns:
+        Returns
+        -------
             Tuple of (result_obj, serialize_time_ms, deserialize_time_ms, size_bytes)
         """
         raise NotImplementedError
 
     def clear(self) -> None:
         """Clear any cached data. Override in cache backends."""
-        pass
 
 
 # ============================================================================
@@ -353,7 +352,8 @@ def create_all_roundtrippers(
         cache_path: Base path for cache storage
         protocol: Pickle protocol version
 
-    Returns:
+    Returns
+    -------
         Dictionary of {name: roundtripper} for all backends
     """
     cache_path.mkdir(parents=True, exist_ok=True)

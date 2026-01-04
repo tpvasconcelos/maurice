@@ -18,7 +18,6 @@ import json
 import platform
 import statistics
 import sys
-import time
 import traceback
 import tracemalloc
 from collections import defaultdict
@@ -33,6 +32,7 @@ import pandas as pd
 from deepdiff import DeepDiff
 from IPython.display import display
 
+from experiments.backends.roundtrippers import BackendType, BaseRoundTripper
 
 # ============================================================================
 # Constants and Configuration
@@ -73,21 +73,6 @@ class SizeTier(Enum):
     MEDIUM = "medium"  # 100 KB - 1 MB
     LARGE = "large"  # 1 MB - 100 MB
     HUGE = "huge"  # > 100 MB
-
-
-class BackendType(Enum):
-    """Classification of backend types for proper comparison."""
-
-    # Pure in-memory serializers (no disk I/O)
-    SERIALIZER = "serializer"  # pickle, dill, cloudpickle, fory
-    PURE_SERIALIZER = "serializer"  # Alias for backwards compatibility
-
-    # Disk-based caches (includes I/O overhead)
-    DISK_CACHE = "disk_cache"  # diskcache direct set/get
-    DECORATOR_CACHE = "decorator_cache"  # memoize/cache decorators (diskcache, joblib)
-
-    # In-memory caches (future)
-    MEMORY_CACHE = "memory_cache"
 
 
 # ============================================================================
@@ -306,14 +291,14 @@ class BackendReport:
         return sum(throughputs) / len(throughputs) if throughputs else None
 
     @property
-    def is_pure_serializer(self) -> bool:
-        """Check if this backend is a pure serializer (no disk I/O)."""
-        return self.backend_type in (BackendType.SERIALIZER, BackendType.PURE_SERIALIZER)
-
-    @property
     def is_disk_cache(self) -> bool:
         """Check if this backend involves disk I/O."""
         return self.backend_type in (BackendType.DISK_CACHE, BackendType.DECORATOR_CACHE)
+
+    @property
+    def is_serializer(self) -> bool:
+        """Check if this backend is a serializer."""
+        return self.backend_type == BackendType.SERIALIZER
 
     def results_by_category(self) -> dict[ObjectCategory, list[TestResult]]:
         """Group results by object category."""
@@ -484,68 +469,6 @@ def profile_memory(func: Callable, *args, **kwargs) -> tuple[Any, MemoryStats]:
 # ============================================================================
 
 
-def timed_serialize(obj: Any, serialize_fn: Callable) -> tuple[bytes, float]:
-    """Serialize with timing. Returns (serialized_data, time_ms).
-
-    Note: serialize_fn should be a function that takes only the object,
-    with protocol already bound (e.g., via functools.partial or lambda).
-    """
-    gc.collect()
-    start = time.perf_counter()
-    data = serialize_fn(obj)
-    elapsed = (time.perf_counter() - start) * 1000
-    return data, elapsed
-
-
-def timed_deserialize(data: bytes, deserialize_fn: Callable) -> tuple[Any, float]:
-    """Deserialize with timing. Returns (object, time_ms)."""
-    gc.collect()
-    start = time.perf_counter()
-    obj = deserialize_fn(data)
-    elapsed = (time.perf_counter() - start) * 1000
-    return obj, elapsed
-
-
-def run_timed_pickle_roundtrip(
-    obj: Any, serialize_fn: Callable, deserialize_fn: Callable
-) -> tuple[Any, float, float, int]:
-    """Run roundtrip with timing and size measurement.
-
-    Note: serialize_fn should be a function that takes only the object,
-    with protocol already bound (e.g., via functools.partial or lambda).
-    """
-    gc.collect()
-    start = time.perf_counter()
-    data = serialize_fn(obj)
-    ser_time = (time.perf_counter() - start) * 1000
-
-    size = len(data) if isinstance(data, bytes) else sys.getsizeof(data)
-
-    gc.collect()
-    start = time.perf_counter()
-    obj_copy = deserialize_fn(data)
-    deser_time = (time.perf_counter() - start) * 1000
-
-    return obj_copy, ser_time, deser_time, size
-
-
-def run_timed_cache_roundtrip(
-    key: str, obj: Any, setter_fn: Callable, getter_fn: Callable
-) -> tuple[Any, float, float, int | None]:
-    """Run cache roundtrip with timing."""
-    gc.collect()
-    start = time.perf_counter()
-    setter_fn(key, obj)
-    ser_time = (time.perf_counter() - start) * 1000
-
-    gc.collect()
-    start = time.perf_counter()
-    obj_copy = getter_fn(key)
-    deser_time = (time.perf_counter() - start) * 1000
-
-    return obj_copy, ser_time, deser_time, None
-
-
 def run_multiple_timed_roundtrips(
     obj: Any,
     roundtrip_fn: Callable,
@@ -565,7 +488,8 @@ def run_multiple_timed_roundtrips(
         warmup_runs: Warmup runs before timing
         profile_memory: If True, profile memory usage (adds overhead)
 
-    Returns:
+    Returns
+    -------
         (obj_copy, serialize_stats, deserialize_stats, size, ser_memory, deser_memory)
     """
     # Warmup runs
@@ -626,286 +550,8 @@ def run_multiple_timed_roundtrips(
 
 
 # ============================================================================
-# Roundtrip Function Factories
-# ============================================================================
-
-
-def create_timed_pickle_roundtrip_fn(
-    serialize_fn,
-    deserialize_fn,
-    backend_type: BackendType | None = None,
-    size_estimator: Callable[[Any], int | None] | None = None,
-):
-    """
-    Create a timed roundtrip function for pickle-style backends.
-
-    Args:
-        serialize_fn: Function to serialize objects (should take only the object)
-        deserialize_fn: Function to deserialize bytes
-        backend_type: Type classification for reporting
-        size_estimator: Optional function to estimate size (not needed for pickle)
-    """
-
-    def roundtrip(key: str, obj: Any):
-        return run_timed_pickle_roundtrip(obj, serialize_fn, deserialize_fn)
-
-    # Attach metadata for reporting
-    roundtrip.backend_type = backend_type or BackendType.SERIALIZER
-    return roundtrip
-
-
-def create_timed_cache_roundtrip_fn(
-    setter_fn,
-    getter_fn,
-    size_estimator: Callable[[Any], int | None] | None = None,
-    backend_type: BackendType | None = None,
-):
-    """
-    Create a timed roundtrip function for cache-style backends.
-
-    Args:
-        setter_fn: Function to store objects (key, obj)
-        getter_fn: Function to retrieve objects (key)
-        size_estimator: Optional function to estimate serialized size
-        backend_type: Type classification for reporting
-    """
-
-    def roundtrip(key: str, obj: Any):
-        obj_copy, ser_time, deser_time, _ = run_timed_cache_roundtrip(
-            key, obj, setter_fn, getter_fn
-        )
-        # Use size estimator if provided
-        size = size_estimator(obj) if size_estimator else None
-        return obj_copy, ser_time, deser_time, size
-
-    # Attach metadata for reporting
-    roundtrip.backend_type = backend_type or BackendType.DISK_CACHE
-    return roundtrip
-
-
-def create_timed_decorator_roundtrip_fn(
-    decorated_fn,
-    size_estimator: Callable[[Any], int | None] | None = None,
-    backend_type: BackendType | None = None,
-):
-    """
-    Create a timed roundtrip function for decorator-style caching.
-
-    Args:
-        decorated_fn: A cached/memoized function
-        size_estimator: Optional function to estimate serialized size
-        backend_type: Type classification for reporting
-    """
-
-    def roundtrip(key: str, obj: Any):
-        gc.collect()
-        # First call (cache miss - includes serialization)
-        start = time.perf_counter()
-        _ = decorated_fn(obj)
-        ser_time = (time.perf_counter() - start) * 1000
-
-        gc.collect()
-        # Second call (cache hit - includes deserialization)
-        start = time.perf_counter()
-        obj_copy = decorated_fn(obj)
-        deser_time = (time.perf_counter() - start) * 1000
-
-        # Use size estimator if provided
-        size = size_estimator(obj) if size_estimator else None
-        return obj_copy, ser_time, deser_time, size
-
-    # Attach metadata for reporting
-    roundtrip.backend_type = backend_type or BackendType.DECORATOR_CACHE
-    return roundtrip
-
-
-# ============================================================================
 # Test Execution
 # ============================================================================
-
-
-def estimate_object_size(obj: Any) -> int:
-    """Estimate the memory size of an object."""
-    try:
-        import pickle
-
-        return len(pickle.dumps(obj))
-    except Exception:
-        return sys.getsizeof(obj)
-
-
-def estimate_pickle_size(obj: Any) -> int | None:
-    """
-    Estimate the serialized size of an object using pickle.
-
-    This is useful for cache backends that don't provide size information,
-    allowing fair throughput comparisons.
-
-    Returns:
-        Size in bytes, or None if estimation fails
-    """
-    try:
-        import pickle
-
-        return len(pickle.dumps(obj))
-    except Exception:
-        return None
-
-
-def test_backend_enhanced(
-    backend_name: str,
-    roundtrip_fn: Callable,
-    all_objects: dict[str, Any],
-    verbose: bool = True,
-    num_runs: int = DEFAULT_NUM_RUNS,
-    warmup_runs: int = DEFAULT_WARMUP_RUNS,
-    profile_memory: bool = False,
-    object_metadata: dict[str, dict] | None = None,
-) -> BackendReport:
-    """
-    Test a backend with detailed timing and reporting.
-
-    Args:
-        backend_name: Name of the backend being tested
-        roundtrip_fn: Function that performs serialize/deserialize roundtrip
-        all_objects: Dictionary of {name: object} to test
-        verbose: Print progress and results
-        num_runs: Number of timing runs for statistical analysis
-        warmup_runs: Number of warmup runs before timing
-        profile_memory: Enable memory profiling (slower)
-        object_metadata: Optional dict with category/tier info for each object
-    """
-    # Extract backend_type from roundtrip function if attached
-    backend_type = getattr(roundtrip_fn, "backend_type", None)
-    report = BackendReport(name=backend_name, backend_type=backend_type)
-    object_metadata = object_metadata or {}
-
-    if verbose:
-        type_label = ""
-        if backend_type:
-            if backend_type in (BackendType.SERIALIZER, BackendType.PURE_SERIALIZER):
-                type_label = " [serializer]"
-            elif backend_type == BackendType.DISK_CACHE:
-                type_label = " [disk cache]"
-            elif backend_type == BackendType.DECORATOR_CACHE:
-                type_label = " [decorator cache]"
-        print(f"\n{'━' * 90}")
-        print(f"  {backend_name}{type_label} (n={num_runs} runs per object)")
-        print(f"{'━' * 90}")
-        print(
-            f"{'Object':<20} {'Status':<6} {'Serialize':<16} {'Deserialize':<16} {'Size':<10} {'Throughput':<12} {'Notes'}"
-        )
-        print(f"{'─' * 90}")
-
-    for obj_name, obj in all_objects.items():
-        result = TestResult(
-            backend=backend_name,
-            object_name=obj_name,
-            success=False,
-            num_runs=num_runs,
-            backend_type=backend_type,
-        )
-
-        # Add metadata if available
-        meta = object_metadata.get(obj_name, {})
-        result.object_category = meta.get("category")
-        result.size_tier = meta.get("size_tier")
-
-        try:
-            # Estimate original size
-            result.original_size_bytes = estimate_object_size(obj)
-            if result.size_tier is None:
-                result.size_tier = get_size_tier(result.original_size_bytes)
-
-            if num_runs > 1:
-                # Multiple runs for statistical analysis
-                obj_copy, ser_stats, deser_stats, size, ser_mem, deser_mem = (
-                    run_multiple_timed_roundtrips(
-                        obj, roundtrip_fn, obj_name, num_runs, warmup_runs, profile_memory
-                    )
-                )
-                result.serialize_stats = ser_stats
-                result.deserialize_stats = deser_stats
-                result.serialize_time_ms = ser_stats.mean_ms
-                result.deserialize_time_ms = deser_stats.mean_ms
-                result.total_time_ms = ser_stats.mean_ms + deser_stats.mean_ms
-                result.serialized_size_bytes = size
-                result.serialize_memory = ser_mem
-                result.deserialize_memory = deser_mem
-            else:
-                # Single run (backwards compatible)
-                obj_copy, ser_time, deser_time, size = roundtrip_fn(obj_name, obj)
-                result.serialize_time_ms = ser_time
-                result.deserialize_time_ms = deser_time
-                result.total_time_ms = ser_time + deser_time
-                result.serialized_size_bytes = size
-
-            # Calculate throughput (bytes/ms * 1000 / 1024^2 = MB/s)
-            if (
-                result.serialized_size_bytes
-                and result.serialize_time_ms
-                and result.serialize_time_ms > 0
-            ):
-                bytes_per_sec = result.serialized_size_bytes * 1000 / result.serialize_time_ms
-                result.serialize_throughput_mbps = bytes_per_sec / (1024 * 1024)  # MB/s
-
-            if (
-                result.serialized_size_bytes
-                and result.deserialize_time_ms
-                and result.deserialize_time_ms > 0
-            ):
-                bytes_per_sec = result.serialized_size_bytes * 1000 / result.deserialize_time_ms
-                result.deserialize_throughput_mbps = bytes_per_sec / (1024 * 1024)  # MB/s
-
-            # Calculate compression ratio
-            if result.original_size_bytes and result.serialized_size_bytes:
-                result.compression_ratio = result.serialized_size_bytes / result.original_size_bytes
-
-            # Verify correctness
-            try:
-                diff = DeepDiff(
-                    obj,
-                    obj_copy,
-                    ignore_order=True,
-                    ignore_type_in_groups=[
-                        (float, np.floating)
-                    ],  # Allow numpy float vs Python float
-                    exclude_regex_paths=[
-                        r"root\['_cache'\]",
-                        r"root\._cache",
-                    ],  # Ignore cache attrs
-                )
-                if diff:
-                    result.success = False
-                    result.diff_summary = _summarize_diff(diff)
-                else:
-                    result.success = True
-            except Exception as diff_err:
-                # DeepDiff can fail on some objects (e.g., functions with closures)
-                # Fall back to simple type check
-                if type(obj) == type(obj_copy):
-                    result.success = True
-                    result.diff_summary = (
-                        f"DeepDiff failed: {type(diff_err).__name__}, type check passed"
-                    )
-                else:
-                    result.success = False
-                    result.diff_summary = f"DeepDiff failed: {type(diff_err).__name__}"
-
-        except Exception as e:
-            result.error_type = type(e).__name__
-            result.error_message = str(e)[:200]
-            result.error_traceback = traceback.format_exc()
-
-        report.results.append(result)
-
-        if verbose:
-            _print_result_row_enhanced(result)
-
-    if verbose:
-        _print_backend_summary_enhanced(report)
-
-    return report
 
 
 def _summarize_diff(diff: dict) -> str:
@@ -1264,8 +910,9 @@ def plot_scaling_analysis(
         operation: 'serialize', 'deserialize', or 'total'
     """
     try:
-        import matplotlib.pyplot as plt
         import re
+
+        import matplotlib.pyplot as plt
 
         fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 5))
 
@@ -1368,10 +1015,12 @@ def plot_backend_comparison_bars(
             values.append(val)
 
             # Color by backend type
-            if report.is_pure_serializer:
-                colors.append("#4CAF50")  # Green for pure serializers
-            else:
+            if report.is_serializer:
+                colors.append("#4CAF50")  # Green for serializers
+            elif report.is_disk_cache:
                 colors.append("#2196F3")  # Blue for disk caches
+            else:
+                raise ValueError("Unknown backend type for coloring")
 
         fig, ax = plt.subplots(figsize=(10, 6))
 
@@ -1407,7 +1056,7 @@ def plot_backend_comparison_bars(
         from matplotlib.patches import Patch
 
         legend_elements = [
-            Patch(facecolor="#4CAF50", label="Pure Serializers"),
+            Patch(facecolor="#4CAF50", label="Serializers"),
             Patch(facecolor="#2196F3", label="Disk Caches"),
         ]
         ax.legend(handles=legend_elements, loc="lower right")
@@ -1471,108 +1120,6 @@ def generate_scaling_report(
 # ============================================================================
 # Main Test Runners
 # ============================================================================
-
-
-def run_all_tests_enhanced(
-    test_backends: list[tuple[str, Callable]],
-    all_objects: dict[str, Any],
-    verbose: bool = True,
-    num_runs: int = DEFAULT_NUM_RUNS,
-    warmup_runs: int = DEFAULT_WARMUP_RUNS,
-    profile_memory: bool = False,
-    object_metadata: dict[str, dict] | None = None,
-) -> list[BackendReport]:
-    """
-    Run all tests and return reports.
-
-    Args:
-        test_backends: List of (name, roundtrip_fn) tuples
-        all_objects: Dictionary of test objects
-        verbose: Print progress
-        num_runs: Number of timing runs per object
-        warmup_runs: Warmup runs before timing
-        profile_memory: Enable memory profiling
-        object_metadata: Optional metadata for categorization
-    """
-    reports = []
-    for backend_name, roundtrip_fn in test_backends:
-        report = test_backend_enhanced(
-            backend_name,
-            roundtrip_fn,
-            all_objects,
-            verbose,
-            num_runs,
-            warmup_runs,
-            profile_memory,
-            object_metadata,
-        )
-        reports.append(report)
-    return reports
-
-
-def run_benchmark_session(
-    test_backends: list[tuple[str, Callable]],
-    all_objects: dict[str, Any],
-    num_runs: int = DEFAULT_NUM_RUNS,
-    warmup_runs: int = DEFAULT_WARMUP_RUNS,
-    profile_memory: bool = False,
-    seed: int | None = None,
-    verbose: bool = True,
-) -> BenchmarkSession:
-    """
-    Run a complete benchmark session with environment capture.
-
-    Args:
-        test_backends: List of (name, roundtrip_fn) tuples
-        all_objects: Dictionary of test objects
-        num_runs: Number of timing runs per object
-        warmup_runs: Warmup runs before timing
-        profile_memory: Enable memory profiling
-        seed: Random seed for reproducibility
-        verbose: Print progress
-
-    Returns
-    -------
-        BenchmarkSession with all results and metadata
-    """
-    if seed is not None:
-        np.random.seed(seed)
-
-    env = BenchmarkEnvironment.capture(seed)
-
-    if verbose:
-        print("=" * 90)
-        print("  BENCHMARK SESSION")
-        print("=" * 90)
-        print(f"  Python: {env.python_version.split()[0]}")
-        print(f"  Platform: {env.platform}")
-        print(f"  Memory: {env.memory_gb:.1f} GB")
-        print(f"  Timestamp: {env.timestamp}")
-        print(f"  Runs per object: {num_runs}")
-        print("=" * 90)
-
-    reports = run_all_tests_enhanced(
-        test_backends,
-        all_objects,
-        verbose=verbose,
-        num_runs=num_runs,
-        warmup_runs=warmup_runs,
-        profile_memory=profile_memory,
-    )
-
-    session = BenchmarkSession(
-        environment=env,
-        reports=reports,
-        config={
-            "num_runs": num_runs,
-            "warmup_runs": warmup_runs,
-            "profile_memory": profile_memory,
-            "num_objects": len(all_objects),
-            "num_backends": len(test_backends),
-        },
-    )
-
-    return session
 
 
 def display_final_report(
@@ -1652,27 +1199,22 @@ def display_final_report(
 
 
 # ============================================================================
-# Legacy Compatibility (for backwards compatibility with existing notebooks)
-# ============================================================================
-
-
-def test_backend(
-    backend_name: str,
-    roundtrip_fn: Callable,
-    all_objects: dict[str, Any],
-    verbose: bool = True,
-) -> BackendReport:
-    """Legacy function - wraps test_backend_enhanced with single run."""
-    return test_backend_enhanced(backend_name, roundtrip_fn, all_objects, verbose, num_runs=1)
-
-
-# ============================================================================
 # New Roundtripper-Based Test Functions
 # ============================================================================
 
 
+def estimate_object_size(obj: Any) -> int:
+    """Estimate the memory size of an object."""
+    try:
+        import pickle
+
+        return len(pickle.dumps(obj))
+    except Exception:
+        return sys.getsizeof(obj)
+
+
 def test_roundtripper(
-    roundtripper,  # BaseRoundTripper from roundtrippers.py
+    roundtripper: BaseRoundTripper,
     all_objects: dict[str, Any],
     verbose: bool = True,
     num_runs: int = DEFAULT_NUM_RUNS,
@@ -1695,19 +1237,8 @@ def test_roundtripper(
         profile_memory: Enable memory profiling (slower)
         object_metadata: Optional dict with category/tier info for each object
     """
-    # Import here to avoid circular imports
-    from roundtrippers import BackendType as RTBackendType, BasePureSerializer, BaseDiskCache
-
-    backend_name = getattr(roundtripper, "name", type(roundtripper).__name__)
-
-    # Determine backend type
-    rt_backend_type = getattr(roundtripper, "backend_type", None)
-    if rt_backend_type == RTBackendType.PURE_SERIALIZER:
-        backend_type = BackendType.PURE_SERIALIZER
-    elif rt_backend_type == RTBackendType.DISK_CACHE:
-        backend_type = BackendType.DISK_CACHE
-    else:
-        backend_type = None
+    backend_name = roundtripper.name
+    backend_type = roundtripper.backend_type
 
     report = BackendReport(name=backend_name, backend_type=backend_type)
     object_metadata = object_metadata or {}
@@ -1819,7 +1350,7 @@ def test_roundtripper(
 
 
 def run_all_roundtrippers(
-    roundtrippers: dict[str, Any],  # dict of name -> BaseRoundTripper
+    roundtrippers: dict[str, BaseRoundTripper],
     all_objects: dict[str, Any],
     verbose: bool = True,
     num_runs: int = DEFAULT_NUM_RUNS,
@@ -1864,15 +1395,15 @@ def run_all_roundtrippers(
 
 
 def generate_backend_type_comparison(reports: list[BackendReport]) -> pd.DataFrame:
-    """Generate comparison grouped by backend type (pure serializer vs disk cache)."""
+    """Generate comparison grouped by backend type (serializer vs disk cache)."""
     data = []
 
     # Group by backend type
-    pure_serializers = [r for r in reports if r.is_pure_serializer]
+    serializers = [r for r in reports if r.is_serializer]
     disk_caches = [r for r in reports if r.is_disk_cache]
 
     for report_group, group_name in [
-        (pure_serializers, "Pure Serializers"),
+        (serializers, "Serializers"),
         (disk_caches, "Disk Caches"),
     ]:
         for report in report_group:
@@ -1899,7 +1430,7 @@ def display_final_report_v2(
     """
     Display comprehensive final report with backend type awareness.
 
-    This is the new preferred display function that separates pure serializers
+    This is the new preferred display function that separates serializers
     from disk caches in the comparison.
     """
     print("\n" + "═" * 90)
@@ -1909,7 +1440,7 @@ def display_final_report_v2(
     # Backend type comparison
     if show_type_comparison:
         print("🔍 Backend Type Comparison:\n")
-        print("   Pure Serializers: measure only CPU-bound serialization time")
+        print("   Serializers: measure only CPU-bound serialization time")
         print("   Disk Caches: measure serialization + disk I/O + cache overhead\n")
         type_df = generate_backend_type_comparison(reports)
         if not type_df.empty:
@@ -1917,24 +1448,24 @@ def display_final_report_v2(
         print()
 
     # Separate reports by type
-    pure_serializers = [r for r in reports if r.is_pure_serializer]
+    serializers = [r for r in reports if r.is_serializer]
     disk_caches = [r for r in reports if r.is_disk_cache]
 
-    if pure_serializers:
+    if serializers:
         print("\n" + "─" * 90)
-        print("  📦 PURE SERIALIZERS (no disk I/O)")
+        print("  📦 SERIALIZERS (no disk I/O)")
         print("─" * 90 + "\n")
-        comparison_df = generate_comparison_report(pure_serializers)
+        comparison_df = generate_comparison_report(serializers)
         display(comparison_df.style.set_properties(**{"text-align": "left"}))
 
-        if len(pure_serializers) > 1:
-            # Find fastest pure serializer
+        if len(serializers) > 1:
+            # Find fastest serializer
             fastest = min(
-                pure_serializers,
+                serializers,
                 key=lambda r: (r.avg_serialize_time_ms or float("inf"))
                 + (r.avg_deserialize_time_ms or float("inf")),
             )
-            print(f"\n   🏆 Fastest pure serializer: {fastest.name}")
+            print(f"\n   🏆 Fastest serializer: {fastest.name}")
 
     if disk_caches:
         print("\n" + "─" * 90)
