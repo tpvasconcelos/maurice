@@ -2,6 +2,8 @@
 
 ### Method Caching
 
+- Document security concerns of method caching with pickled objects. E.g., the cache could be poisoned with malicious pickled data. Users should only use this feature in trusted environments where they control the objects stored in the cache (e.g., local disk, remote trusted storage).
+
 ## Features
 -
 - Make method caching work for async methods

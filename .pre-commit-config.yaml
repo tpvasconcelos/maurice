@@ -96,5 +96,5 @@ repos:
     rev: v0.14.8
     hooks:
       - id: ruff-format
-      - id: ruff
+      - id: ruff-check
         args: [ --show-fixes, --exit-non-zero-on-fix ]

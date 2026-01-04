@@ -5,6 +5,10 @@
 scikit-learn
 pandas
 matplotlib
+deepdiff
+cloudpickle
+diskcache
+pyfory
 
 # build dependencies
 setuptools>=64
